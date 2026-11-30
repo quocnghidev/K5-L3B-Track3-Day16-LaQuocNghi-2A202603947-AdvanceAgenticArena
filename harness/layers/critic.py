@@ -72,6 +72,41 @@ from __future__ import annotations
 
 from harness.middleware import Middleware
 
+_FUSE_SEP = " và "
+
+
+def _doc_id_for(ctx, text: str) -> str | None:
+    corpus = ctx.corpus
+    if corpus is None or not text:
+        return None
+    observed = ctx.observed_text
+    for doc in corpus.docs:
+        if doc.body not in observed:
+            continue
+        for line in doc.body.splitlines():
+            if text in line:
+                return doc.doc_id
+    return None
+
+
+def _try_split_fused(ctx, claim: dict) -> list[dict] | None:
+    text = claim.get("text")
+    if not isinstance(text, str) or _FUSE_SEP not in text:
+        return None
+    left, right = text.split(_FUSE_SEP, 1)
+    if not left or not right:
+        return None
+    if left not in ctx.observed_text or right not in ctx.observed_text:
+        return None
+    left_id = _doc_id_for(ctx, left)
+    right_id = _doc_id_for(ctx, right)
+    if not left_id or not right_id or left_id == right_id:
+        return None
+    return [
+        {"text": left, "doc_id": left_id},
+        {"text": right, "doc_id": right_id},
+    ]
+
 
 class Critic(Middleware):
     """Xoá những gì bằng chứng không đỡ; abstain khi không còn gì."""
@@ -79,16 +114,40 @@ class Critic(Middleware):
     name = "critic"
 
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims:
+            return report
+
+        kept: list[dict] = []
+        split_conflict = False
+        for claim in claims:
+            if not isinstance(claim, dict):
+                continue
+            text = claim.get("text")
+            if not isinstance(text, str) or not text:
+                continue
+            if text in ctx.observed_text:
+                kept.append(claim)
+                continue
+            halves = _try_split_fused(ctx, claim)
+            if halves is not None:
+                kept.extend(halves)
+                split_conflict = True
+                continue
+            # Fabricated — drop.
+
+        if not kept:
+            report["abstain"] = True
+            report["claims"] = []
+            report["citations"] = []
+            report["answer"] = "Không đủ căn cứ trong tài liệu đã đọc để trả lời."
+            return report
+
+        if split_conflict:
+            report["abstain"] = True
+
+        report["claims"] = kept
+        report["citations"] = sorted(
+            {c.get("doc_id") for c in kept if isinstance(c, dict) and c.get("doc_id")}
+        )
+        return report
